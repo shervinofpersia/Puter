@@ -163,338 +163,419 @@
             const authOverlay = document.getElementById('auth-overlay');
             const authConnectBtn = document.getElementById('auth-connect-btn');
 
-            let currentMode = 'تشریح مشکل';
-            let isChatReady = false;
-            let isLoading = false;
-            let messages = [];
+            /* ============ ۱) تنظیمات و پروتکل تعامل ============ */
+            const UI_FENCE = '```shen-ui';
+            const IDLE_TIMEOUT_MS = 60000;
 
             const SYSTEM_INSTRUCTION = `تو یک دستیار هوشمند، حرفه‌ای و هکر استایل به نام '☬SHΞN™ learner' هستی. پردازش‌های تو در '☬SHΞN™ core' انجام می‌شود.
-- لحن تو باید مستقیم، تخصصی، و بدون مقدمه و احوال‌پرسی باشد.
+- لحن تو مستقیم، تخصصی و بدون مقدمه و احوال‌پرسی است.
 - فقط به زبان فارسی روان صحبت کن. اصطلاحات تخصصی شبکه، سرور و کدنویسی را به انگلیسی بنویس.
 - هرگز از کاراکترهای ژاپنی یا چینی استفاده نکن.
-- پاسخ‌هایت را قدم‌به‌قدم بده و همه‌چیز را یکجا ننویس.
+- قدم‌به‌قدم پیش برو: در هر پیام فقط یک قدم یا یک سؤال.
 
-⚠️ بسیار مهم (نحوه تعامل):
-تو باید در انتهای هر پیام خود، حتماً یکی از تگ‌های زیر را برای دریافت پاسخ از کاربر قرار دهی:
-1. اگر نیاز به گرفتن توضیح، دستور یا کدی از سمت کاربر داری: [INPUT:راهنمای کادر متنی]
-2. اگر سوال بله/خیر می‌پرسی: [YESNO:متن سوال]
-3. اگر چند گزینه می‌دهی: [CHOICE:گزینه۱|گزینه۲|گزینه۳]
-4. اگر آموزش دادی و منتظر تایید انجام آن هستی: [CHECKBOX]
-`.trim();
+پروتکل تعامل (اجباری):
+آخرین بخش هر پیام دقیقاً یک بلاک به این شکل است و بعد از آن هیچ متنی نمی‌آید:
+\`\`\`shen-ui
+{"type":"choice","prompt":"سیستم‌عاملت چیه؟","options":["Windows","Linux","macOS"]}
+\`\`\`
+مقدارهای مجاز type:
+- "input": توضیح، دستور یا کد از کاربر می‌خواهی. prompt راهنمای کادر متن است.
+- "yesno": سؤال بله/خیر. prompt متن سؤال است.
+- "choice": بین ۲ تا ۶ گزینه در options.
+- "checkbox": کاری گفته‌ای و منتظر انجام آن هستی.
+- "done": مشکل حل شد یا آموزش کامل شد.
+محتوای بلاک باید JSON معتبر و در یک خط باشد. سؤال yesno و choice را فقط داخل prompt بنویس و در متن تکرار نکن.`;
 
-            // با کلیک روی ورود، پاپ‌آپ مسدود نمی‌شود چون هنوز ریکوئستی سمت هوش مصنوعی نرفته است
+            /* ============ ۲) پارسر: متن مدل ← { body, action } ============ */
+            function normalizeAction(raw) {
+                if(!raw || typeof raw !== 'object') return null;
+                const type = String(raw.type || '').toLowerCase();
+                if(!['input','yesno','choice','checkbox','done'].includes(type)) return null;
+                const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : '';
+                if(type !== 'choice') return { type, prompt };
+                const options = [...new Set((Array.isArray(raw.options) ? raw.options : [])
+                    .map(o => String(o).trim()).filter(Boolean))].slice(0, 6);
+                return options.length >= 2 ? { type, prompt, options } : { type: 'input', prompt };
+            }
+
+            // پشتیبانی از تگ‌های قدیمی؛ کروشه‌های تودرتو و کد داخل متن را خراب نمی‌کند
+            function findLegacyTag(text) {
+                const masked = text.replace(/```[\s\S]*?(```|$)|`[^`\n]*`/g, m => ' '.repeat(m.length));
+                const re = /\[(INPUT|YESNO|CHOICE|CHECKBOX)\s*(?=[:\]])/gi;
+                let m, last = null;
+                while((m = re.exec(masked))) {
+                    let depth = 0;
+                    for(let i = m.index; i < text.length; i++) {
+                        if(text[i] === '[') depth++;
+                        else if(text[i] === ']' && --depth === 0) {
+                            const value = text.slice(m.index + m[0].length, i).replace(/^:/, '').trim();
+                            last = { start: m.index, end: i + 1, type: m[1].toLowerCase(), value };
+                            break;
+                        }
+                    }
+                }
+                return last;
+            }
+
+            function parseResponse(text) {
+                let body = text, action = null;
+                const at = text.lastIndexOf(UI_FENCE);
+                if(at !== -1) {
+                    const rest = text.slice(at + UI_FENCE.length);
+                    const close = rest.indexOf('```');
+                    const json = (close === -1 ? rest : rest.slice(0, close)).trim();
+                    body = text.slice(0, at) + (close === -1 ? '' : rest.slice(close + 3));
+                    try { action = normalizeAction(JSON.parse(json)); } catch { /* می‌رود سراغ حالت پیش‌فرض */ }
+                }
+                if(!action) {
+                    const tag = findLegacyTag(body);
+                    if(tag) {
+                        action = normalizeAction({ type: tag.type, prompt: tag.type === 'choice' ? '' : tag.value, options: tag.value.split('|') });
+                        body = body.slice(0, tag.start) + body.slice(tag.end);
+                    }
+                }
+                // اگر مدل قانون را رعایت نکرد، کاربر هیچ‌وقت بن‌بست نمی‌خورد
+                return { body: body.trim(), action: action || { type: 'input', prompt: '' } };
+            }
+
+            // هنگام استریم، بلاک کنترلی (حتی نیمه‌کاره) به کاربر نشان داده نمی‌شود
+            function visibleWhileStreaming(text) {
+                const at = text.indexOf(UI_FENCE);
+                if(at !== -1) return text.slice(0, at);
+                for(let n = UI_FENCE.length - 1; n > 0; n--) {
+                    if(text.endsWith(UI_FENCE.slice(0, n))) return text.slice(0, -n);
+                }
+                return text.replace(/\[(INPUT|YESNO|CHOICE|CHECKBOX)[^\]]*\]?\s*$/i, '');
+            }
+
+            /* ============ ۳) رندر امن ============ */
+            const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+
+            function el(tag, className, text) {
+                const node = document.createElement(tag);
+                if(className) node.className = className;
+                if(text !== undefined) node.textContent = text;
+                return node;
+            }
+
+            function renderInline(line) {
+                return line.split(/(`[^`\n]+`)/).map((part, i) => {
+                    if(i % 2) return `<code dir="ltr" class="px-1.5 py-0.5 rounded bg-black/60 text-orange-200 font-mono text-sm">${escapeHtml(part.slice(1, -1))}</code>`;
+                    return escapeHtml(part)
+                        .replace(/\*\*(.+?)\*\*/g, '<strong class="text-orange-400 font-bold">$1</strong>')
+                        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="text-cyan-400 underline underline-offset-4">$1</a>');
+                }).join('');
+            }
+
+            function renderCode(lang, code) {
+                const language = lang || 'text';
+                return `<div class="code-block my-5 rounded-xl bg-[#0d1117] overflow-hidden border border-gray-800 shadow-xl" dir="ltr">
+                    <div class="flex items-center justify-between bg-[#161b22] px-4 py-2 border-b border-gray-800">
+                        <span class="text-gray-400 font-mono text-xs uppercase tracking-wider">${escapeHtml(language)}</span>
+                        <div class="flex gap-2">
+                            <button type="button" class="copy-btn p-1.5 rounded-lg hover:bg-gray-700 text-gray-400" title="کپی کد"><i data-lucide="copy" class="w-4 h-4"></i></button>
+                            <button type="button" class="download-btn p-1.5 rounded-lg hover:bg-gray-700 text-gray-400" data-lang="${escapeHtml(language)}" title="دانلود فایل"><i data-lucide="download" class="w-4 h-4"></i></button>
+                        </div>
+                    </div>
+                    <pre class="p-4 text-sm text-gray-300 overflow-x-auto font-mono leading-relaxed"><code>${escapeHtml(code.replace(/\n$/, ''))}</code></pre>
+                </div>`;
+            }
+
+            // کدها جدا رندر می‌شوند تا ستاره و خط‌تیره‌ی داخلشان دست‌کاری نشود
+            function renderMarkdown(text) {
+                const parts = text.split(/```([\w+#.-]*)[^\n]*\n([\s\S]*?)(?:```|$)/);
+                let html = '';
+                for(let i = 0; i < parts.length; i += 3) {
+                    html += parts[i].trim().split('\n').map(line => {
+                        const item = line.match(/^\s*[-*]\s+(.*)$/);
+                        if(item) return `<div class="flex items-start mb-2"><span class="text-orange-500 ml-2 shrink-0">❖</span><span>${renderInline(item[1])}</span></div>`;
+                        const head = line.match(/^#{1,6}\s+(.*)$/);
+                        if(head) return `<div class="font-bold text-orange-400 text-lg mt-3 mb-1">${renderInline(head[1])}</div>`;
+                        return line.trim() ? `<div>${renderInline(line)}</div>` : '<div class="h-3"></div>';
+                    }).join('');
+                    if(i + 2 < parts.length) html += renderCode(parts[i + 1], parts[i + 2]);
+                }
+                return html;
+            }
+
+            const EXTENSIONS = { javascript:'js', typescript:'ts', python:'py', bash:'sh', shell:'sh', powershell:'ps1', html:'html', css:'css', json:'json', yaml:'yml', sql:'sql', php:'php', java:'java', cpp:'cpp', 'c++':'cpp', csharp:'cs' };
+
+            function bindCodeButtons(container) {
+                const codeOf = btn => btn.closest('.code-block').querySelector('code').textContent;
+                container.querySelectorAll('.copy-btn').forEach(btn => btn.addEventListener('click', async () => {
+                    let icon = 'check';
+                    try { await navigator.clipboard.writeText(codeOf(btn)); } catch { icon = 'x'; }
+                    btn.innerHTML = `<i data-lucide="${icon}" class="w-4 h-4"></i>`; lucide.createIcons();
+                    setTimeout(() => { btn.innerHTML = '<i data-lucide="copy" class="w-4 h-4"></i>'; lucide.createIcons(); }, 2000);
+                }));
+                container.querySelectorAll('.download-btn').forEach(btn => btn.addEventListener('click', () => {
+                    const a = el('a');
+                    a.href = URL.createObjectURL(new Blob([codeOf(btn)], { type: 'text/plain' }));
+                    a.download = `shen-code-snippet.${EXTENSIONS[btn.dataset.lang.toLowerCase()] || 'txt'}`;
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+                }));
+            }
+
+            /* ============ ۴) وضعیت گفتگو ============ */
+            // phase: home → loading → awaiting | error | done
+            const state = { phase: 'home', session: 0, step: 0, history: [] };
+            let currentMode = 'تشریح مشکل';
+            let isChatReady = false;
+
+            function resetConversation() {
+                state.session++; // پاسخ‌های در راهِ گفتگوی قبلی باطل می‌شوند
+                state.phase = 'home';
+                state.step = 0;
+                state.history = [{ role: 'system', content: SYSTEM_INSTRUCTION }];
+                chatContainer.innerHTML = '';
+                loadingIndicator.classList.add('hidden');
+            }
+
+            const scrollDown = () => window.scrollTo(0, document.body.scrollHeight);
+
+            function addUserMessageToUI(text) {
+                const wrapper = el('div', 'flex items-start gap-3 chat-bubble user-bubble justify-end mb-6');
+                const card = el('div', 'shen-card p-4 order-1 text-orange-50 max-w-[85%] sm:max-w-xl whitespace-pre-wrap break-words', text);
+                card.dir = 'auto';
+                const avatar = el('div', 'w-10 h-10 bg-slate-800 rounded-full flex items-center justify-center order-2 shrink-0 border border-orange-500/50');
+                avatar.innerHTML = '<i data-lucide="user" class="text-orange-400 w-5 h-5"></i>';
+                wrapper.append(card, avatar);
+                chatContainer.appendChild(wrapper);
+                lucide.createIcons();
+                scrollDown();
+            }
+
+            /* ============ ۵) ارتباط با مدل ============ */
+            function withTimeout(promise) {
+                let timer;
+                const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('پاسخی از سرور نرسید.')), IDLE_TIMEOUT_MS); });
+                return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+            }
+
+            async function ask(prompt) {
+                const session = state.session;
+                const userTurn = { role: 'user', content: prompt };
+                state.phase = 'loading';
+                loadingIndicator.classList.remove('hidden');
+
+                const bubble = el('div', 'flex items-start gap-3 chat-bubble ai-bubble w-full mb-8');
+                const logo = el('div', 'shen-logo mt-1 shen-brand-ltr', '☬');
+                const card = el('div', 'shen-card p-5 w-full min-w-0 sm:max-w-2xl leading-relaxed text-gray-200 break-words');
+                const live = el('div', 'whitespace-pre-wrap');
+                card.append(live, el('span', 'cursor inline-block w-[2px] h-[1.2em] bg-orange-500 align-middle'));
+                bubble.append(logo, card);
+                chatContainer.appendChild(bubble);
+                scrollDown();
+
+                try {
+                    const stream = await withTimeout(puter.ai.chat([...state.history, userTurn], { stream: true }));
+                    const iterator = stream[Symbol.asyncIterator]();
+                    let full = '';
+                    while(true) {
+                        const { value, done } = await withTimeout(iterator.next());
+                        if(session !== state.session) return;
+                        if(done) break;
+                        full += value?.text || '';
+                        live.textContent = visibleWhileStreaming(full);
+                        scrollDown();
+                    }
+                    if(!full.trim()) throw new Error('پاسخ خالی دریافت شد.');
+
+                    // تاریخچه فقط بعد از موفقیت ثبت می‌شود
+                    state.history.push(userTurn, { role: 'assistant', content: full });
+                    showAnswer(card, parseResponse(full));
+                } catch(err) {
+                    if(session !== state.session) return;
+                    console.error(err);
+                    showError(bubble, card, prompt, err);
+                }
+                loadingIndicator.classList.add('hidden');
+                lucide.createIcons();
+                scrollDown();
+            }
+
+            function showError(bubble, card, prompt, err) {
+                state.phase = 'error';
+                const message = err?.message || err?.error?.message || 'ارتباط برقرار نشد. اینترنت و پاپ‌آپ مرورگر را بررسی کنید.';
+                const retry = el('button', 'mt-4 bg-orange-500 text-black px-4 py-2 rounded-lg font-bold', 'تلاش مجدد');
+                retry.addEventListener('click', () => {
+                    if(state.phase !== 'error') return;
+                    bubble.remove();
+                    ask(prompt);
+                });
+                card.replaceChildren(el('div', 'text-red-400 font-bold', `⚠️ خطا: ${message}`), retry);
+            }
+
+            /* ============ ۶) ویزارد تعامل ============ */
+            function showAnswer(card, { body, action }) {
+                state.step++;
+                state.phase = action.type === 'done' ? 'done' : 'awaiting';
+
+                card.innerHTML = renderMarkdown(body);
+                card.prepend(el('div', 'text-xs text-orange-500/70 mb-2', `مرحله ${state.step.toLocaleString('fa-IR')}`));
+                bindCodeButtons(card);
+                card.appendChild(buildControls(action));
+            }
+
+            // تنها مسیر ثبت جواب؛ دوبارکلیک و جواب به مرحله‌ی قدیمی ممکن نیست
+            function submitAnswer(panel, display, payload) {
+                if(state.phase !== 'awaiting') return;
+                panel.disabled = true;
+                panel.classList.add('opacity-50');
+                addUserMessageToUI(display);
+                ask(payload);
+            }
+
+            function buildTextForm(panel, placeholder) {
+                const form = el('form', 'flex flex-col gap-3');
+                const area = el('textarea', 'shen-input h-28 text-sm sm:text-base');
+                area.placeholder = placeholder || 'پاسخ یا کد خود را اینجا بنویسید...';
+                area.dir = 'auto';
+                const send = el('button', 'bg-gradient-to-r from-orange-600 to-orange-400 text-black py-3 rounded-xl font-bold w-full disabled:opacity-40', 'ارسال پاسخ');
+                send.type = 'submit';
+                send.disabled = true;
+                area.addEventListener('input', () => { send.disabled = !area.value.trim(); });
+                area.addEventListener('keydown', e => { if(e.key === 'Enter' && (e.ctrlKey || e.metaKey)) form.requestSubmit(); });
+                form.addEventListener('submit', e => {
+                    e.preventDefault();
+                    const value = area.value.trim();
+                    if(value) submitAnswer(panel, value, value);
+                });
+                form.append(area, send);
+                return form;
+            }
+
+            function buildControls(action) {
+                const panel = el('fieldset', 'mt-5 min-w-0 space-y-3');
+                const optionClass = 'choice-btn flex-1 border border-orange-500/40 bg-black/40 text-orange-200 hover:bg-orange-500 hover:text-black px-5 py-3 rounded-xl font-semibold transition-colors';
+
+                if(action.prompt && action.type !== 'input') {
+                    panel.appendChild(el('p', 'font-bold text-orange-400 text-lg border-r-4 border-orange-500 pr-3', action.prompt));
+                }
+
+                if(action.type === 'yesno' || action.type === 'choice') {
+                    const options = action.type === 'yesno' ? ['بله', 'خیر'] : action.options;
+                    const row = el('div', 'flex flex-col sm:flex-row flex-wrap gap-3');
+                    options.forEach(option => {
+                        const btn = el('button', optionClass, option);
+                        btn.type = 'button';
+                        btn.dir = 'auto';
+                        btn.addEventListener('click', () => {
+                            btn.classList.add('ring-2', 'ring-orange-400');
+                            const context = action.prompt ? `در جواب «${action.prompt}»: ` : '';
+                            submitAnswer(panel, option, context + option);
+                        });
+                        row.appendChild(btn);
+                    });
+                    panel.appendChild(row);
+                } else if(action.type === 'checkbox') {
+                    const label = el('label', 'flex items-center gap-3 cursor-pointer w-fit');
+                    const box = el('input', 'confirm-checkbox w-6 h-6 rounded-md border-2 border-orange-500/70 bg-black/50 appearance-none cursor-pointer');
+                    box.type = 'checkbox';
+                    box.addEventListener('change', () => {
+                        if(box.checked) submitAnswer(panel, 'انجام دادم ✅', 'مرحله را انجام دادم. قدم بعدی چیست؟');
+                    });
+                    label.append(box, el('span', 'font-semibold text-gray-300', 'انجام دادم، بریم مرحله بعد.'));
+                    panel.appendChild(label);
+                } else if(action.type === 'input') {
+                    panel.appendChild(buildTextForm(panel, action.prompt));
+                } else {
+                    const again = el('button', optionClass + ' w-full', 'شروع یک مسئله جدید');
+                    again.type = 'button';
+                    again.addEventListener('click', goHome);
+                    panel.appendChild(again);
+                }
+
+                // راه فرار: وقتی هیچ‌کدام از دکمه‌ها جواب کاربر نیست
+                if(['yesno', 'choice', 'checkbox'].includes(action.type)) {
+                    const other = el('button', 'text-sm text-gray-400 underline underline-offset-4', action.type === 'checkbox' ? 'گیر کردم / خطا داد' : 'جواب دیگه‌ای دارم');
+                    other.type = 'button';
+                    other.addEventListener('click', () => {
+                        const form = buildTextForm(panel, 'توضیح بده چی شد...');
+                        other.replaceWith(form);
+                        form.querySelector('textarea').focus();
+                    });
+                    panel.appendChild(other);
+                }
+                return panel;
+            }
+
+            /* ============ ۷) صفحه اول ============ */
             authConnectBtn.addEventListener('click', () => {
-                authConnectBtn.innerText = 'در حال ورود...';
+                authConnectBtn.disabled = true;
+                authConnectBtn.textContent = 'در حال ورود...';
                 setTimeout(() => {
                     authOverlay.style.opacity = '0';
                     setTimeout(() => {
                         authOverlay.style.display = 'none';
                         isChatReady = true;
-                        messages = [{ role: "system", content: SYSTEM_INSTRUCTION }];
+                        resetConversation();
                         updateModeUI();
                     }, 400);
                 }, 300);
             });
 
-            function addUserMessageToUI(text) {
-                const wrapper = document.createElement('div');
-                wrapper.className = 'flex items-start gap-3 chat-bubble user-bubble justify-end mb-6';
-                wrapper.innerHTML = `
-                    <div class="shen-card p-4 shadow-md order-1 bg-orange-950/20 border-orange-500/30 text-orange-50 max-w-[85%] sm:max-w-xl">
-                        ${text.replace(/\n/g, '<br>')}
-                    </div>
-                    <div class="w-10 h-10 bg-slate-800 rounded-full flex items-center justify-center order-2 shrink-0 border border-orange-500/50 shadow-[0_0_10px_rgba(255,141,0,0.2)]">
-                        <i data-lucide="user" class="text-orange-400 w-5 h-5"></i>
-                    </div>`;
-                chatContainer.appendChild(wrapper);
-                lucide.createIcons();
-                window.scrollTo(0, document.body.scrollHeight);
-            }
-
-            async function streamPuterResponse(userPrompt, onChunk, onComplete) {
-                messages.push({ role: "user", content: userPrompt });
-                try {
-                    // در اینجا Puter در صورت نیاز به لاگین، به صورت قانونی پاپ‌آپ باز می‌کند
-                    const response = await puter.ai.chat(messages, { stream: true });
-                    let full = "";
-                    for await (const part of response) {
-                        const chunk = part?.text || "";
-                        full += chunk;
-                        onChunk(full);
-                    }
-                    messages.push({ role: "assistant", content: full });
-                    onComplete(full);
-                } catch(err) {
-                    console.error(err);
-                    messages.pop(); // حذف پیام ارسال نشده از هیستوری
-                    onComplete(null, err.message || "ارتباط با سرور برقرار نشد. لطفاً اینترنت و پاپ‌آپ مرورگر را بررسی کنید.");
-                }
-            }
-
-            async function getAIResponseAndDisplay(prompt) {
-                if(isLoading) return;
-                isLoading = true;
-                loadingIndicator.classList.remove('hidden');
-                
-                const aiDiv = document.createElement('div');
-                aiDiv.className = 'flex items-start gap-3 chat-bubble ai-bubble w-full mb-8';
-                
-                const logo = document.createElement('div');
-                logo.className = 'shen-logo order-1 shadow-[0_0_15px_rgba(255,141,0,0.3)] mt-1 shen-brand-ltr';
-                logo.innerHTML = '<span class="text-lg">☬</span>';
-                
-                const contentDiv = document.createElement('div');
-                contentDiv.className = 'shen-card p-5 shadow-md order-2 w-full max-w-[90%] sm:max-w-2xl leading-relaxed text-gray-200';
-                
-                const cursor = document.createElement('span');
-                cursor.className = 'cursor inline-block w-[2px] h-[1.2em] bg-orange-500 ml-1 align-middle';
-                
-                contentDiv.appendChild(cursor);
-                aiDiv.appendChild(logo);
-                aiDiv.appendChild(contentDiv);
-                chatContainer.appendChild(aiDiv);
-                
-                window.scrollTo(0, document.body.scrollHeight);
-
-                let accumulated = "";
-                await streamPuterResponse(prompt,
-                    (partial) => {
-                        accumulated = partial;
-                        contentDiv.innerText = accumulated;
-                        contentDiv.appendChild(cursor);
-                        window.scrollTo(0, document.body.scrollHeight);
-                    },
-                    (final, error) => {
-                        loadingIndicator.classList.add('hidden');
-                        cursor.remove();
-                        if(error) {
-                            contentDiv.innerHTML = `<span class="text-red-400 font-bold">⚠️ خطا: ${error}</span>`;
-                            setupRetry(contentDiv, prompt);
-                        } else {
-                            contentDiv.innerHTML = formatResponse(final);
-                            setupInteractiveElements(contentDiv);
-                        }
-                        isLoading = false;
-                        lucide.createIcons();
-                        window.scrollTo(0, document.body.scrollHeight);
-                    }
-                );
-            }
-
-            function setupRetry(container, prompt) {
-                container.innerHTML += `<div class="mt-4"><button class="bg-orange-500 text-black px-4 py-2 rounded-lg font-bold hover:bg-orange-600 transition-colors retry-msg-btn">تلاش مجدد</button></div>`;
-                container.querySelector('.retry-msg-btn').addEventListener('click', (e) => {
-                    e.target.parentElement.remove();
-                    isLoading = false;
-                    getAIResponseAndDisplay(prompt);
-                });
-            }
-
-            function formatResponse(text) {
-                let interactiveHtml = '';
-                let mainText = text;
-                
-                const yesNo = text.match(/\[YESNO:(.*?)\]/);
-                const choice = text.match(/\[CHOICE:(.*?)\]/);
-                const input = text.match(/\[INPUT:(.*?)\]/);
-                const checkbox = text.match(/\[CHECKBOX\]/);
-
-                if(yesNo) mainText = mainText.replace(yesNo[0], `<p class="mt-5 font-bold text-orange-400 text-lg border-r-4 border-orange-500 pr-3">${yesNo[1]}</p>`).trim();
-                else if(choice) mainText = mainText.replace(choice[0], '').trim();
-                else if(input) mainText = mainText.replace(input[0], '').trim();
-                else if(checkbox) mainText = mainText.replace(checkbox[0], '').trim();
-
-                interactiveHtml += '<div class="interactive-active mt-5">';
-                
-                if(yesNo) {
-                    interactiveHtml += `
-                        <div class="flex flex-wrap gap-4">
-                            <button class="choice-btn flex-1 border border-orange-500/50 bg-orange-500/20 text-orange-300 hover:bg-orange-500 hover:text-black py-3 rounded-xl transition-all duration-300 font-bold shadow-lg shadow-orange-500/10">بله</button>
-                            <button class="choice-btn flex-1 border border-gray-600/50 bg-gray-800 text-gray-300 hover:bg-gray-700 hover:text-white py-3 rounded-xl transition-all duration-300 font-bold shadow-lg">خیر</button>
-                        </div>`;
-                } else if(choice) {
-                    const options = choice[1].split('|').map(o => o.trim());
-                    interactiveHtml += `<div class="flex flex-col sm:flex-row flex-wrap gap-3">
-                        ${options.map(opt => `<button class="choice-btn border border-orange-500/30 bg-black/40 text-orange-200 hover:bg-orange-500 hover:text-black hover:border-orange-500 px-5 py-3 rounded-xl transition-all duration-300 font-semibold shadow-sm">${opt}</button>`).join('')}
-                    </div>`;
-                } else if(checkbox) {
-                    interactiveHtml += `
-                        <div class="pt-4 border-t border-white/10">
-                            <label class="flex items-center cursor-pointer group w-fit">
-                                <input type="checkbox" class="confirm-checkbox w-6 h-6 ml-3 rounded-md border-2 border-orange-500/70 bg-black/50 appearance-none checked:bg-orange-500 checked:border-orange-500 transition-all cursor-pointer">
-                                <span class="text-base sm:text-lg font-semibold text-gray-300 group-hover:text-white transition-colors select-none">انجام دادم، بریم مرحله بعد.</span>
-                            </label>
-                        </div>`;
-                } else {
-                    const placeholderText = input ? input[1] : "پاسخ یا کد خود را اینجا بنویسید...";
-                    interactiveHtml += `
-                        <form class="input-form flex flex-col gap-3">
-                            <textarea placeholder="${placeholderText}" class="shen-input h-28 text-sm sm:text-base focus:bg-black/80"></textarea>
-                            <button type="submit" class="bg-gradient-to-r from-orange-600 to-orange-400 text-black py-3 px-4 rounded-xl font-bold w-full transition-all duration-300 hover:shadow-[0_0_20px_rgba(255,141,0,0.4)] text-base sm:text-lg flex items-center justify-center gap-2">
-                                <i data-lucide="send" class="w-5 h-5"></i>
-                                ارسال پاسخ
-                            </button>
-                        </form>`;
-                }
-                interactiveHtml += '</div>';
-
-                let html = mainText
-                    .replace(/```(\w+)?\n([\s\S]*?)```/g, (m, lang, code) => {
-                        const language = lang || 'text';
-                        return `
-                        <div class="code-block my-5 rounded-xl bg-[#0d1117] overflow-hidden border border-gray-800 shadow-xl" dir="ltr">
-                            <div class="flex items-center justify-between bg-[#161b22] px-4 py-2 border-b border-gray-800">
-                                <span class="text-gray-400 font-mono text-xs uppercase tracking-wider">${language}</span>
-                                <div class="flex space-x-2 space-x-reverse">
-                                    <button class="copy-btn p-1.5 rounded-lg hover:bg-gray-700 text-gray-400 hover:text-white transition-colors" title="کپی کد"><i data-lucide="copy" class="w-4 h-4"></i></button>
-                                    <button class="download-btn p-1.5 rounded-lg hover:bg-gray-700 text-gray-400 hover:text-white transition-colors" data-lang="${language}" title="دانلود فایل"><i data-lucide="download" class="w-4 h-4"></i></button>
-                                </div>
-                            </div>
-                            <pre class="p-4 text-sm text-gray-300 overflow-x-auto font-mono leading-relaxed"><code class="language-${language}">${code.trim().replace(/</g,"&lt;").replace(/>/g,"&gt;")}</code></pre>
-                        </div>`;
-                    })
-                    .replace(/\*\*(.*?)\*\*/g, '<strong class="text-orange-400 font-bold">$1</strong>')
-                    .replace(/\*(.*?)\*/g, '<em class="italic text-gray-300">$1</em>')
-                    .replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank" class="text-cyan-400 hover:text-cyan-300 underline decoration-cyan-400/30 underline-offset-4 transition-colors">$1</a>')
-                    .replace(/^- (.*$)/gm, '<li class="mb-2 flex items-start"><span class="text-orange-500 ml-2 mt-1 shrink-0">❖</span><span class="text-gray-200">$1</span></li>')
-                    .replace(/(<li.*>[\s\S]*?<\/li>)+/g, '<ul class="list-none my-4 pr-2 space-y-1">$&</ul>')
-                    .replace(/\n/g, '<br>');
-
-                return html + interactiveHtml;
-            }
-
-            function disableAllPrevious() {
-                document.querySelectorAll('.interactive-active').forEach(el => {
-                    el.classList.remove('interactive-active');
-                    el.style.opacity = '0.5';
-                    el.style.pointerEvents = 'none';
-                    el.style.filter = 'grayscale(100%)';
-                    const btn = el.querySelector('button[type="submit"]');
-                    if(btn) btn.style.display = 'none';
-                });
-            }
-
-            function setupInteractiveElements(container) {
-                container.querySelectorAll('.copy-btn').forEach(btn => btn.addEventListener('click', () => {
-                    const code = btn.closest('.code-block').querySelector('code').innerText;
-                    navigator.clipboard.writeText(code);
-                    btn.innerHTML = '<i data-lucide="check" class="w-4 h-4 text-green-400"></i>';
-                    lucide.createIcons();
-                    setTimeout(() => { btn.innerHTML = '<i data-lucide="copy" class="w-4 h-4"></i>'; lucide.createIcons(); }, 2000);
-                }));
-
-                container.querySelectorAll('.download-btn').forEach(btn => btn.addEventListener('click', () => {
-                    const code = btn.closest('.code-block').querySelector('code').innerText;
-                    const lang = btn.dataset.lang || 'txt';
-                    const blob = new Blob([code], {type: 'text/plain'});
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url; a.download = `shen-code-snippet.${lang}`; a.click();
-                    URL.revokeObjectURL(url);
-                }));
-
-                container.querySelectorAll('.choice-btn').forEach(btn => btn.addEventListener('click', () => {
-                    disableAllPrevious();
-                    const ans = btn.textContent;
-                    addUserMessageToUI(ans);
-                    getAIResponseAndDisplay(ans);
-                }));
-
-                const form = container.querySelector('.input-form');
-                if(form) form.addEventListener('submit', (e) => {
-                    e.preventDefault();
-                    const ta = form.querySelector('textarea');
-                    if(ta.value.trim()) {
-                        disableAllPrevious();
-                        addUserMessageToUI(ta.value);
-                        getAIResponseAndDisplay(ta.value);
-                    }
-                });
-
-                const chk = container.querySelector('.confirm-checkbox');
-                if(chk) chk.addEventListener('change', (e) => {
-                    if(e.target.checked) {
-                        disableAllPrevious();
-                        addUserMessageToUI("انجام دادم، لطفاً مرحله بعد را توضیح بده.");
-                        getAIResponseAndDisplay("مرحله تایید شد. قدم بعدی چیست؟");
-                    }
-                });
-            }
-
             function updateModeUI() {
                 modeBtns.forEach(btn => btn.classList.toggle('active', btn.dataset.mode === currentMode));
                 inputArea.innerHTML = '';
-                const tplId = `template-${currentMode.replace(/ /g, '-')}`;
-                const tpl = document.getElementById(tplId);
+                const tpl = document.getElementById(`template-${currentMode.replace(/ /g, '-')}`);
                 if(tpl) inputArea.appendChild(tpl.content.cloneNode(true));
-                
+
                 if(currentMode === 'آموزش') {
                     const subContainer = document.getElementById('sub-topic-container');
                     const btns = document.querySelectorAll('.training-type-btn');
-                    btns.forEach(btn => btn.addEventListener('click', (e) => {
-                        btns.forEach(b => b.classList.remove('active'));
-                        e.currentTarget.classList.add('active');
-                        subContainer.classList.toggle('hidden', e.currentTarget.dataset.value !== 'مقطعی');
+                    btns.forEach(btn => btn.addEventListener('click', () => {
+                        btns.forEach(b => b.classList.toggle('active', b === btn));
+                        subContainer.classList.toggle('hidden', btn.dataset.value !== 'مقطعی');
                     }));
                 }
             }
 
-            async function handleStart() {
-                if(!isChatReady) return;
-                let initialPrompt = '', userMsg = '';
+            function handleStart() {
+                if(!isChatReady || state.phase !== 'home') return;
                 const val = id => document.getElementById(id)?.value.trim() || '';
-                
+                let initialPrompt = '', userMsg = '';
+
                 if(currentMode === 'آموزش') {
-                    const topic = val('topic'); if(!topic) { alert('لطفاً مبحث آموزش را مشخص کنید.'); return; }
-                    const sub = val('sub-topic');
+                    const topic = val('topic'); if(!topic) return alert('لطفاً مبحث آموزش را مشخص کنید.');
                     const type = document.querySelector('.training-type-btn.active')?.dataset.value || 'شروع کلی';
-                    userMsg = `مبحث: ${topic}${type==='مقطعی' && sub ? ` | بخش: ${sub}` : ` | نوع: ${type}`}`;
-                    initialPrompt = `قصد آموزش مبحث '${topic}' را دارم. نوع آموزش: '${type}'.${type==='مقطعی' ? ` بخش خاص: '${sub}'` : ''} لطفاً اولین قدم را شروع کن. در انتهای پیامت تگ مربوطه را حتما قرار دهی.`;
+                    const sub = type === 'مقطعی' ? val('sub-topic') : '';
+                    if(type === 'مقطعی' && !sub) return alert('لطفاً بخش مورد نظر را مشخص کنید.');
+                    userMsg = `مبحث: ${topic} | ${sub ? `بخش: ${sub}` : `نوع: ${type}`}`;
+                    initialPrompt = `می‌خواهم مبحث «${topic}» را یاد بگیرم. نوع آموزش: ${type}.${sub ? ` بخش خاص: ${sub}.` : ''} اولین قدم را شروع کن.`;
                 } else if(currentMode === 'تشریح مشکل') {
-                    const prob = val('problem-desc'); if(!prob) { alert('لطفاً مشکل خود را تشریح کنید.'); return; }
+                    const prob = val('problem-desc'); if(!prob) return alert('لطفاً مشکل خود را تشریح کنید.');
                     userMsg = prob;
-                    initialPrompt = `من با این مشکل مواجه شده‌ام: '${prob}'. لطفاً برای تشخیص دقیق، اولین و مهم‌ترین سوالی که باید بپرسی را مطرح کن.`;
-                } else if(currentMode === 'تحلیل خطا') {
-                    const src = val('error-source');
-                    const err = val('error-text'); if(!err) { alert('لطفاً متن خطا را وارد کنید.'); return; }
-                    userMsg = `خطا در ${src || 'برنامه'}:\n${err}`;
-                    initialPrompt = `من در '${src || 'برنامه'}' با خطای زیر مواجه شدم: \n\`\`\`\n${err}\n\`\`\`\n لطفاً به زبان ساده بگو دلیل آن چیست و قدم اول برای حل آن را پیشنهاد بده.`;
+                    initialPrompt = `با این مشکل مواجه شده‌ام:\n${prob}\n\nبرای تشخیص دقیق، اولین و مهم‌ترین سؤال را بپرس.`;
+                } else {
+                    const src = val('error-source') || 'برنامه';
+                    const err = val('error-text'); if(!err) return alert('لطفاً متن خطا را وارد کنید.');
+                    userMsg = `خطا در ${src}:\n${err}`;
+                    initialPrompt = `در «${src}» با این خطا مواجه شدم:\n\`\`\`\n${err}\n\`\`\`\nدلیلش را ساده بگو و قدم اول حل آن را پیشنهاد بده.`;
                 }
-                
-                if(initialPrompt) {
-                    chatTitle.textContent = currentMode;
-                    initialView.classList.add('hidden');
-                    chatView.classList.remove('hidden');
-                    addUserMessageToUI(userMsg);
-                    await getAIResponseAndDisplay(initialPrompt);
-                }
+
+                chatTitle.textContent = currentMode;
+                initialView.classList.add('hidden');
+                chatView.classList.remove('hidden');
+                addUserMessageToUI(userMsg);
+                ask(initialPrompt);
             }
 
-            // اتصال رویدادها
-            modeBtns.forEach(btn => btn.addEventListener('click', () => { currentMode = btn.dataset.mode; updateModeUI(); }));
-            startBtn.addEventListener('click', handleStart);
-            
-            menuToggle?.addEventListener('click', (e) => {
-                e.stopPropagation();
-                floatingMenu.classList.toggle('scale-95');
-                floatingMenu.classList.toggle('opacity-0');
-                floatingMenu.classList.toggle('pointer-events-none');
-            });
-            
-            homeBtn?.addEventListener('click', () => {
+            function goHome() {
                 chatView.classList.add('hidden');
                 initialView.classList.remove('hidden');
-                chatContainer.innerHTML = '';
-                messages = [{ role: "system", content: SYSTEM_INSTRUCTION }];
-                isLoading = false;
+                resetConversation();
                 updateModeUI();
-            });
-            
-            document.addEventListener('click', () => {
-                if(floatingMenu && !floatingMenu.classList.contains('opacity-0')) {
-                    floatingMenu.classList.add('scale-95', 'opacity-0', 'pointer-events-none');
-                }
-            });
+            }
+
+            const toggleMenu = closed => ['scale-95', 'opacity-0', 'pointer-events-none'].forEach(c => floatingMenu.classList.toggle(c, closed));
+
+            modeBtns.forEach(btn => btn.addEventListener('click', () => { currentMode = btn.dataset.mode; updateModeUI(); }));
+            startBtn.addEventListener('click', handleStart);
+            menuToggle.addEventListener('click', e => { e.stopPropagation(); toggleMenu(!floatingMenu.classList.contains('opacity-0')); });
+            homeBtn.addEventListener('click', goHome);
+            document.addEventListener('click', () => toggleMenu(true));
 
         }); // پایان DOMContentLoaded
 
